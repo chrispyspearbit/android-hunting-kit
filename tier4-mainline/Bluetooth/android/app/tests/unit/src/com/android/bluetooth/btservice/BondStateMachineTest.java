@@ -1,0 +1,850 @@
+/*
+ * Copyright (C) 2018 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.android.bluetooth.btservice;
+
+import static android.Manifest.permission.BLUETOOTH_CONNECT;
+import static android.bluetooth.BluetoothDevice.BOND_BONDED;
+import static android.bluetooth.BluetoothDevice.BOND_BONDING;
+import static android.bluetooth.BluetoothDevice.BOND_NONE;
+import static android.bluetooth.BluetoothProfile.CONNECTION_POLICY_UNKNOWN;
+
+import static com.android.bluetooth.TestUtils.getRealDevice;
+import static com.android.bluetooth.TestUtils.mockGetBluetoothManager;
+import static com.android.bluetooth.TestUtils.mockGetSystemService;
+
+import static com.google.common.truth.Truth.assertThat;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+
+import android.bluetooth.BluetoothDevice;
+import android.companion.CompanionDeviceManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.os.ParcelUuid;
+import android.os.UserHandle;
+import android.platform.test.flag.junit.SetFlagsRule;
+
+import androidx.test.filters.MediumTest;
+import androidx.test.platform.app.InstrumentationRegistry;
+
+import com.android.bluetooth.TestLooper;
+import com.android.bluetooth.TestUtils;
+import com.android.bluetooth.Utils;
+import com.android.bluetooth.a2dp.A2dpService;
+import com.android.bluetooth.a2dpsink.A2dpSinkService;
+import com.android.bluetooth.csip.CsipSetCoordinatorService;
+import com.android.bluetooth.flags.Flags;
+import com.android.bluetooth.hap.HapClientService;
+import com.android.bluetooth.hfp.HeadsetService;
+import com.android.bluetooth.hfpclient.HeadsetClientService;
+import com.android.bluetooth.hid.HidHostService;
+import com.android.bluetooth.le_audio.LeAudioService;
+import com.android.bluetooth.pbapclient.PbapClientService;
+import com.android.bluetooth.vc.VolumeControlService;
+import com.android.tests.bluetooth.FlagsWrapper;
+import com.android.tests.bluetooth.MockitoRule;
+
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+import org.mockito.Mock;
+
+import platform.test.runner.parameterized.ParameterizedAndroidJunit4;
+import platform.test.runner.parameterized.Parameters;
+
+import java.util.List;
+import java.util.Optional;
+
+/** Test cases for {@link BondStateMachine}. */
+@MediumTest
+@RunWith(ParameterizedAndroidJunit4.class)
+public class BondStateMachineTest {
+    @Rule public final SetFlagsRule mSetFlagsRule;
+    @Rule public final MockitoRule mMockitoRule = new MockitoRule();
+
+    @Mock private AdapterService mAdapterService;
+    @Mock private AdapterNativeInterface mNativeInterface;
+    @Mock private PackageManager mPackageManager;
+
+    @Mock HidHostService mHidHostService;
+    @Mock A2dpService mA2dpService;
+    @Mock HeadsetService mHeadsetService;
+    @Mock HeadsetClientService mHeadsetClientService;
+    @Mock A2dpSinkService mA2dpSinkService;
+    @Mock PbapClientService mPbapClientService;
+    @Mock LeAudioService mLeAudioService;
+    @Mock CsipSetCoordinatorService mCsipSetCoordinatorService;
+    @Mock VolumeControlService mVolumeControlService;
+    @Mock HapClientService mHapClientService;
+
+    private static final int TEST_BOND_REASON = 0;
+    private static final byte[] TEST_BT_ADDR_BYTES = {00, 11, 22, 33, 44, 55};
+    private static final byte[] TEST_BT_ADDR_BYTES_2 = {00, 11, 22, 33, 44, 66};
+    private static final int[] DEVICE_TYPES = {
+        BluetoothDevice.DEVICE_TYPE_CLASSIC,
+        BluetoothDevice.DEVICE_TYPE_DUAL,
+        BluetoothDevice.DEVICE_TYPE_LE
+    };
+    private static final ParcelUuid[] TEST_UUIDS = {
+        ParcelUuid.fromString("0000111E-0000-1000-8000-00805F9B34FB")
+    };
+
+    private AdapterProperties mAdapterProperties;
+    private BluetoothDevice mDevice;
+    private RemoteDevices mRemoteDevices;
+    private BondStateMachine mStateMachine;
+    private TestLooper mLooper;
+    private RemoteDevices.DeviceProperties mDeviceProperties;
+    private int mVerifyCount = 0;
+
+    @Parameters(name = "{0}")
+    public static List<FlagsWrapper> getParams() {
+        return FlagsWrapper.progressionOf(Flags.FLAG_WATCH_DEVICE_OVERRIDE_AIRPLANE_MODE);
+    }
+
+    public BondStateMachineTest(FlagsWrapper flags) {
+        mSetFlagsRule = new SetFlagsRule(flags.getFlags());
+    }
+
+    @Before
+    public void setUp() throws Exception {
+        mLooper = new TestLooper();
+
+        doReturn(mNativeInterface).when(mAdapterService).getNative();
+        doReturn(mPackageManager).when(mAdapterService).getPackageManager();
+
+        mockGetBluetoothManager(mAdapterService);
+        mockGetSystemService(mAdapterService, CompanionDeviceManager.class);
+        mRemoteDevices = new RemoteDevices(mAdapterService, mLooper.getLooper());
+
+        var context = InstrumentationRegistry.getInstrumentation().getContext();
+        doReturn(context.getResources()).when(mAdapterService).getResources();
+        mAdapterProperties =
+                new AdapterProperties(mAdapterService, mRemoteDevices, mLooper.getLooper());
+        mAdapterProperties.init();
+        mStateMachine =
+                new BondStateMachine(
+                        mAdapterService, mLooper.getLooper(), mAdapterProperties, mRemoteDevices);
+    }
+
+    @Test
+    public void testCreateBondAfterRemoveBond() {
+        // Set up two devices already bonded.
+        RemoteDevices.DeviceProperties deviceProperties1, deviceProperties2;
+        deviceProperties1 = mRemoteDevices.addDeviceProperties(TEST_BT_ADDR_BYTES);
+        deviceProperties2 = mRemoteDevices.addDeviceProperties(TEST_BT_ADDR_BYTES_2);
+        BluetoothDevice device1, device2;
+        device1 = mRemoteDevices.getDevice(TEST_BT_ADDR_BYTES);
+        device2 = mRemoteDevices.getDevice(TEST_BT_ADDR_BYTES_2);
+        deviceProperties1.mBondState = BOND_BONDED;
+        deviceProperties2.mBondState = BOND_BONDED;
+
+        doReturn(true).when(mNativeInterface).removeBond(any(byte[].class));
+        doReturn(true)
+                .when(mNativeInterface)
+                .createBond(any(byte[].class), eq(BluetoothDevice.ADDRESS_TYPE_PUBLIC), anyInt());
+
+        // The removeBond() request for a bonded device should invoke the removeBondNative() call.
+        sendAndDispatchMessage(BondStateMachine.REMOVE_BOND, device1);
+        sendAndDispatchMessage(BondStateMachine.REMOVE_BOND, device2);
+
+        verify(mNativeInterface).removeBond(eq(TEST_BT_ADDR_BYTES));
+        verify(mNativeInterface).removeBond(eq(TEST_BT_ADDR_BYTES_2));
+
+        mStateMachine.bondStateChangeCallback(
+                AbstractionLayer.BT_STATUS_SUCCESS, TEST_BT_ADDR_BYTES, BOND_NONE, 0);
+        syncHandler(BondStateMachine.BONDING_STATE_CHANGE);
+        mStateMachine.bondStateChangeCallback(
+                AbstractionLayer.BT_STATUS_SUCCESS, TEST_BT_ADDR_BYTES_2, BOND_NONE, 0);
+        syncHandler(BondStateMachine.BONDING_STATE_CHANGE);
+
+        // Try to pair these two devices again, createBondNative() should be invoked.
+        sendAndDispatchMessage(BondStateMachine.CREATE_BOND, device1);
+        sendAndDispatchMessage(BondStateMachine.CREATE_BOND, device2);
+
+        verify(mNativeInterface)
+                .createBond(
+                        eq(TEST_BT_ADDR_BYTES), eq(BluetoothDevice.ADDRESS_TYPE_PUBLIC), anyInt());
+        verify(mNativeInterface)
+                .createBond(
+                        eq(TEST_BT_ADDR_BYTES_2),
+                        eq(BluetoothDevice.ADDRESS_TYPE_PUBLIC),
+                        anyInt());
+    }
+
+    @Test
+    public void testCreateBondWithLeDevice() {
+        mStateMachine.mPendingBondedDevices.clear();
+
+        BluetoothDevice device1 =
+                getRealDevice(
+                        Utils.getAddressStringFromByte(TEST_BT_ADDR_BYTES),
+                        BluetoothDevice.ADDRESS_TYPE_PUBLIC);
+        BluetoothDevice device2 =
+                getRealDevice(
+                        Utils.getAddressStringFromByte(TEST_BT_ADDR_BYTES_2),
+                        BluetoothDevice.ADDRESS_TYPE_RANDOM);
+
+        // The createBond() request for two devices with different address types.
+        sendAndDispatchMessage(BondStateMachine.CREATE_BOND, device1);
+        sendAndDispatchMessage(BondStateMachine.CREATE_BOND, device2);
+
+        verify(mNativeInterface)
+                .createBond(
+                        eq(TEST_BT_ADDR_BYTES), eq(BluetoothDevice.ADDRESS_TYPE_PUBLIC), anyInt());
+        verify(mNativeInterface)
+                .createBond(
+                        eq(TEST_BT_ADDR_BYTES_2),
+                        eq(BluetoothDevice.ADDRESS_TYPE_RANDOM),
+                        anyInt());
+    }
+
+    @Test
+    public void testUuidUpdateWithPendingDevice() {
+        mRemoteDevices.reset();
+        mStateMachine.mPendingBondedDevices.clear();
+
+        RemoteDevices.DeviceProperties pendingDeviceProperties =
+                mRemoteDevices.addDeviceProperties(TEST_BT_ADDR_BYTES_2);
+        BluetoothDevice pendingDevice = pendingDeviceProperties.getDevice();
+        assertThat(pendingDevice).isNotNull();
+        mStateMachine.sendIntent(pendingDevice, BOND_BONDED, TEST_BOND_REASON, false);
+
+        RemoteDevices.DeviceProperties testDeviceProperties =
+                mRemoteDevices.addDeviceProperties(TEST_BT_ADDR_BYTES);
+        testDeviceProperties.mUuidsBrEdr = TEST_UUIDS;
+        BluetoothDevice testDevice = testDeviceProperties.getDevice();
+        assertThat(testDevice).isNotNull();
+
+        sendAndDispatchMessage(
+                BondStateMachine.BONDING_STATE_CHANGE,
+                BOND_BONDING,
+                AbstractionLayer.BT_STATUS_RMT_DEV_DOWN,
+                testDevice);
+
+        pendingDeviceProperties.mUuidsBrEdr = TEST_UUIDS;
+        syncHandler(BondStateMachine.BONDING_STATE_CHANGE); // message was deferred
+
+        sendAndDispatchMessage(BondStateMachine.UUID_UPDATE, pendingDevice);
+        sendAndDispatchMessage(
+                BondStateMachine.BONDING_STATE_CHANGE,
+                BOND_BONDED,
+                AbstractionLayer.BT_STATUS_SUCCESS,
+                testDevice);
+
+        syncHandler(BondStateMachine.UUID_UPDATE); // message was deferred
+
+        assertThat(mLooper.nextMessage()).isNull();
+        assertThat(mStateMachine.mPendingBondedDevices).isEmpty();
+    }
+
+    private void resetRemoteDevice(int deviceType) {
+        // Reset mRemoteDevices for the test.
+        mRemoteDevices.reset();
+        mDeviceProperties = mRemoteDevices.addDeviceProperties(TEST_BT_ADDR_BYTES);
+        mDevice = mDeviceProperties.getDevice();
+        assertThat(mDevice).isNotNull();
+        mDeviceProperties.mDeviceType = deviceType;
+        mStateMachine.mPendingBondedDevices.clear();
+    }
+
+    @Test
+    public void testSendIntent() {
+        int badBondState = 42;
+        mVerifyCount = 0;
+
+        // Uuid not available, mPendingBondedDevice is empty.
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_NONE, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_BONDING, false, BOND_BONDING, true, BOND_NONE, BOND_BONDING, false);
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_BONDED, false, BOND_BONDED, true, BOND_NONE, BOND_BONDING, true);
+        testSendIntentNoPendingDevice(
+                BOND_NONE, badBondState, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, BOND_NONE, false, BOND_NONE, true, BOND_BONDING, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, BOND_BONDED, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, true);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING,
+                badBondState,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, BOND_NONE, false, BOND_NONE, true, BOND_BONDED, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                true,
+                BOND_BONDED,
+                BOND_BONDING,
+                false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, BOND_BONDED, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, badBondState, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_NONE, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_BONDING, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_NONE, BOND_BONDED, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_NONE, badBondState, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, BOND_NONE, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, BOND_BONDING, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, BOND_BONDED, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDING, badBondState, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, BOND_NONE, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, BOND_BONDING, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, BOND_BONDED, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDevice(
+                BOND_BONDED, badBondState, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        // Uuid not available, mPendingBondedDevice contains a remote device.
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_NONE, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_BONDING, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_BONDED, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, badBondState, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, BOND_NONE, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, BOND_BONDED, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING,
+                badBondState,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, BOND_NONE, false, BOND_NONE, true, BOND_BONDING, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, BOND_BONDING, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, BOND_BONDED, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, true);
+        testSendIntentPendingDevice(
+                BOND_BONDED, badBondState, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_NONE, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_BONDING, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, BOND_BONDED, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_NONE, badBondState, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, BOND_NONE, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, BOND_BONDING, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, BOND_BONDED, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDING, badBondState, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, BOND_NONE, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, BOND_BONDING, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDevice(
+                BOND_BONDED,
+                BOND_BONDED,
+                true,
+                BOND_BONDED,
+                true,
+                BOND_BONDING,
+                BOND_BONDED,
+                false);
+        testSendIntentPendingDevice(
+                BOND_BONDED, badBondState, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        // Uuid available, mPendingBondedDevice is empty.
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_NONE, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDING, false, BOND_BONDING, true, BOND_NONE, BOND_BONDING, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDED, false, BOND_BONDED, true, BOND_NONE, BOND_BONDED, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, badBondState, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING, BOND_NONE, false, BOND_NONE, true, BOND_BONDING, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING,
+                BOND_BONDED,
+                false,
+                BOND_BONDED,
+                true,
+                BOND_BONDING,
+                BOND_BONDED,
+                false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING,
+                badBondState,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, BOND_NONE, false, BOND_NONE, true, BOND_BONDED, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                true,
+                BOND_BONDED,
+                BOND_BONDING,
+                false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, BOND_BONDED, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, badBondState, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_NONE, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDING, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDED, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_NONE, badBondState, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING, BOND_NONE, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING, BOND_BONDING, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING, BOND_BONDED, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDING, badBondState, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, BOND_NONE, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, BOND_BONDING, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, BOND_BONDED, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentNoPendingDeviceWithUuid(
+                BOND_BONDED, badBondState, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        // Uuid available, mPendingBondedDevice contains a remote device.
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_NONE, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDING, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDED, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, badBondState, false, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, BOND_NONE, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING,
+                BOND_BONDING,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, BOND_BONDED, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING,
+                badBondState,
+                false,
+                BOND_BONDING,
+                false,
+                BOND_NONE,
+                BOND_NONE,
+                false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, BOND_NONE, false, BOND_NONE, true, BOND_BONDING, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, BOND_BONDING, false, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED,
+                BOND_BONDED,
+                false,
+                BOND_BONDED,
+                true,
+                BOND_BONDING,
+                BOND_BONDED,
+                false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, badBondState, false, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_NONE, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDING, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, BOND_BONDED, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_NONE, badBondState, true, BOND_NONE, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, BOND_NONE, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, BOND_BONDING, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, BOND_BONDED, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDING, badBondState, true, BOND_BONDING, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, BOND_NONE, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, BOND_BONDING, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED,
+                BOND_BONDED,
+                true,
+                BOND_BONDED,
+                true,
+                BOND_BONDING,
+                BOND_BONDED,
+                false);
+        testSendIntentPendingDeviceWithUuid(
+                BOND_BONDED, badBondState, true, BOND_BONDED, false, BOND_NONE, BOND_NONE, false);
+    }
+
+    @Test
+    public void clearProfilePriority() {
+        doReturn(Optional.of(mHidHostService)).when(mAdapterService).getHidHostService();
+        doReturn(Optional.of(mA2dpService)).when(mAdapterService).getA2dpService();
+        // Random profile intentionally left out to test empty case
+        doReturn(Optional.empty()).when(mAdapterService).getHeadsetService();
+        doReturn(Optional.of(mHeadsetClientService))
+                .when(mAdapterService)
+                .getHeadsetClientService();
+        doReturn(Optional.of(mA2dpSinkService)).when(mAdapterService).getA2dpSinkService();
+        // Random profile intentionally left out to test empty case
+        doReturn(Optional.empty()).when(mAdapterService).getPbapClientService();
+        doReturn(Optional.of(mLeAudioService)).when(mAdapterService).getLeAudioService();
+        doReturn(Optional.of(mCsipSetCoordinatorService))
+                .when(mAdapterService)
+                .getCsipSetCoordinatorService();
+        doReturn(Optional.of(mVolumeControlService))
+                .when(mAdapterService)
+                .getVolumeControlService();
+        // Random profile intentionally left out to test empty case
+        doReturn(Optional.empty()).when(mAdapterService).getHapClientService();
+
+        mStateMachine.clearProfilePriority(mDevice);
+
+        InOrder inOrder =
+                inOrder(
+                        mHidHostService,
+                        mA2dpService,
+                        mHeadsetClientService,
+                        mA2dpSinkService,
+                        mLeAudioService,
+                        mCsipSetCoordinatorService,
+                        mVolumeControlService);
+
+        inOrder.verify(mHidHostService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mA2dpService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mHeadsetClientService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mA2dpSinkService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mLeAudioService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mCsipSetCoordinatorService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+        inOrder.verify(mVolumeControlService)
+                .setConnectionPolicy(eq(mDevice), eq(CONNECTION_POLICY_UNKNOWN));
+
+        verify(mHeadsetService, never()).setConnectionPolicy(any(), anyInt());
+        verify(mPbapClientService, never()).setConnectionPolicy(any(), anyInt());
+        verify(mHapClientService, never()).setConnectionPolicy(any(), anyInt());
+    }
+
+    private void testSendIntentCase(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist) {
+        ArgumentCaptor<Intent> intentArgument = ArgumentCaptor.forClass(Intent.class);
+
+        // Setup old state before start test.
+        mDeviceProperties.mBondState = oldState;
+
+        try {
+            mStateMachine.sendIntent(
+                    mDevice, newState, TEST_BOND_REASON, isTriggerFromDelayMessage);
+        } catch (IllegalArgumentException e) {
+            // Do nothing.
+        }
+
+        // Properties are removed when bond is removed
+        if (newState != BluetoothDevice.BOND_NONE) {
+            assertThat(mDeviceProperties.getBondState()).isEqualTo(expectedNewState);
+        }
+
+        // Check for bond state Intent status.
+        if (shouldBroadcast) {
+            if (Flags.onlyBroadcastToLocalUser()) {
+                verify(mAdapterService, times(++mVerifyCount))
+                        .sendBroadcast(
+                                intentArgument.capture(), eq(BLUETOOTH_CONNECT), any(Bundle.class));
+            } else {
+                verify(mAdapterService, times(++mVerifyCount))
+                        .sendBroadcastAsUser(
+                                intentArgument.capture(), eq(UserHandle.ALL),
+                                eq(BLUETOOTH_CONNECT), any(Bundle.class));
+            }
+            verifyBondStateChangeIntent(
+                    broadcastOldState, broadcastNewState, intentArgument.getValue());
+        } else {
+            if (Flags.onlyBroadcastToLocalUser()) {
+                verify(mAdapterService, times(mVerifyCount))
+                        .sendBroadcast(any(Intent.class), anyString(), any(Bundle.class));
+            } else {
+                verify(mAdapterService, times(mVerifyCount))
+                        .sendBroadcastAsUser(
+                                any(Intent.class),
+                                any(UserHandle.class),
+                                anyString(),
+                                any(Bundle.class));
+            }
+        }
+
+        if (shouldDelayMessageExist) {
+            assertThat(mStateMachine.hasMessage(mStateMachine.BONDED_INTENT_DELAY)).isTrue();
+            mStateMachine.removeMessage(mStateMachine.BONDED_INTENT_DELAY);
+        } else {
+            assertThat(mStateMachine.hasMessage(mStateMachine.BONDED_INTENT_DELAY)).isFalse();
+        }
+    }
+
+    private void testSendIntentForAllDeviceTypes(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist,
+            BluetoothDevice pendingBondedDevice,
+            ParcelUuid[] uuids) {
+        for (int deviceType : DEVICE_TYPES) {
+            resetRemoteDevice(deviceType);
+            if (pendingBondedDevice != null) {
+                mStateMachine.mPendingBondedDevices.add(mDevice);
+            }
+            if (uuids != null) {
+                // Add dummy UUID for the device.
+                mDeviceProperties.mUuidsBrEdr = TEST_UUIDS;
+            }
+            testSendIntentCase(
+                    oldState,
+                    newState,
+                    isTriggerFromDelayMessage,
+                    expectedNewState,
+                    shouldBroadcast,
+                    broadcastOldState,
+                    broadcastNewState,
+                    shouldDelayMessageExist);
+        }
+    }
+
+    private void testSendIntentNoPendingDeviceWithUuid(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist) {
+        testSendIntentForAllDeviceTypes(
+                oldState,
+                newState,
+                isTriggerFromDelayMessage,
+                expectedNewState,
+                shouldBroadcast,
+                broadcastOldState,
+                broadcastNewState,
+                shouldDelayMessageExist,
+                null,
+                TEST_UUIDS);
+    }
+
+    private void testSendIntentPendingDeviceWithUuid(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist) {
+        testSendIntentForAllDeviceTypes(
+                oldState,
+                newState,
+                isTriggerFromDelayMessage,
+                expectedNewState,
+                shouldBroadcast,
+                broadcastOldState,
+                broadcastNewState,
+                shouldDelayMessageExist,
+                mDevice,
+                TEST_UUIDS);
+    }
+
+    private void testSendIntentPendingDevice(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist) {
+        testSendIntentForAllDeviceTypes(
+                oldState,
+                newState,
+                isTriggerFromDelayMessage,
+                expectedNewState,
+                shouldBroadcast,
+                broadcastOldState,
+                broadcastNewState,
+                shouldDelayMessageExist,
+                mDevice,
+                null);
+    }
+
+    private void testSendIntentNoPendingDevice(
+            int oldState,
+            int newState,
+            boolean isTriggerFromDelayMessage,
+            int expectedNewState,
+            boolean shouldBroadcast,
+            int broadcastOldState,
+            int broadcastNewState,
+            boolean shouldDelayMessageExist) {
+        testSendIntentForAllDeviceTypes(
+                oldState,
+                newState,
+                isTriggerFromDelayMessage,
+                expectedNewState,
+                shouldBroadcast,
+                broadcastOldState,
+                broadcastNewState,
+                shouldDelayMessageExist,
+                null,
+                null);
+    }
+
+    private void verifyBondStateChangeIntent(int oldState, int newState, Intent intent) {
+        assertThat(intent).isNotNull();
+        assertThat(intent.getAction()).isEqualTo(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        assertThat(intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class))
+                .isEqualTo(mDevice);
+        assertThat(intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)).isEqualTo(newState);
+        assertThat(intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1))
+                .isEqualTo(oldState);
+        if (newState == BOND_NONE) {
+            assertThat(intent.getIntExtra(BluetoothDevice.EXTRA_UNBOND_REASON, -1))
+                    .isEqualTo(TEST_BOND_REASON);
+        } else {
+            assertThat(intent.getIntExtra(BluetoothDevice.EXTRA_UNBOND_REASON, -1)).isEqualTo(-1);
+        }
+    }
+
+    private void syncHandler(int what) {
+        TestUtils.syncHandler(mLooper, what);
+    }
+
+    private void sendAndDispatchMessage(int what, Object obj) {
+        sendAndDispatchMessage(what, 0, 0, obj);
+    }
+
+    private void sendAndDispatchMessage(int what, int arg1, int arg2, Object obj) {
+        mStateMachine.sendMessage(what, arg1, arg2, obj);
+        syncHandler(what);
+    }
+}

@@ -1,0 +1,880 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.android.bluetooth.btservice;
+
+import static android.Manifest.permission.BLUETOOTH_CONNECT;
+import static android.bluetooth.BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+import static android.bluetooth.BluetoothDevice.TRANSPORT_BREDR;
+import static android.bluetooth.BluetoothProfile.STATE_CONNECTED;
+import static android.bluetooth.BluetoothProfile.STATE_DISCONNECTED;
+import static android.bluetooth.BluetoothProfile.STATE_DISCONNECTING;
+
+import static androidx.test.espresso.intent.matcher.IntentMatchers.hasAction;
+import static androidx.test.espresso.intent.matcher.IntentMatchers.hasExtra;
+
+import static com.android.bluetooth.TestUtils.getTestDevice;
+import static com.android.bluetooth.TestUtils.mockGetBluetoothManager;
+import static com.android.bluetooth.TestUtils.mockGetSystemService;
+
+import static com.google.common.truth.Truth.assertThat;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothAssignedNumbers;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothHeadset;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothSinkAudioPolicy;
+import android.bluetooth.EncryptionStatus;
+import android.companion.CompanionDeviceManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Bundle;
+import android.os.HandlerThread;
+import android.os.Message;
+import android.os.TestLooperManager;
+import android.platform.test.annotations.EnableFlags;
+import android.platform.test.flag.junit.SetFlagsRule;
+
+import androidx.test.filters.MediumTest;
+import androidx.test.platform.app.InstrumentationRegistry;
+
+import com.android.bluetooth.Utils;
+import com.android.bluetooth.bas.BatteryService;
+import com.android.bluetooth.btservice.RemoteDevices.DeviceProperties;
+import com.android.bluetooth.flags.Flags;
+import com.android.bluetooth.hfp.HeadsetHalConstants;
+import com.android.dx.mockito.inline.extended.ExtendedMockito;
+import com.android.tests.bluetooth.FlagsWrapper;
+import com.android.tests.bluetooth.StaticMockitoRule;
+
+import org.hamcrest.Matcher;
+import org.hamcrest.core.AllOf;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.InOrder;
+import org.mockito.Mock;
+import org.mockito.hamcrest.MockitoHamcrest;
+
+import platform.test.runner.parameterized.ParameterizedAndroidJunit4;
+import platform.test.runner.parameterized.Parameters;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** Test cases for {@link RemoteDevices}. */
+@MediumTest
+@RunWith(ParameterizedAndroidJunit4.class)
+public class RemoteDevicesTest {
+    @Rule public final StaticMockitoRule mMockitoRule = new StaticMockitoRule(Config.class);
+    @Rule public final SetFlagsRule mSetFlagsRule;
+
+    @Mock private AdapterService mAdapterService;
+    @Mock private PackageManager mPackageManager;
+
+    private final BluetoothDevice mDevice = getTestDevice(43);
+
+    private InOrder mInOrder;
+    private RemoteDevices mRemoteDevices;
+    private HandlerThread mHandlerThread;
+    private TestLooperManager mTestLooperManager;
+
+    @Parameters(name = "{0}")
+    public static List<FlagsWrapper> getParams() {
+        return FlagsWrapper.progressionOf(Flags.FLAG_WATCH_DEVICE_OVERRIDE_AIRPLANE_MODE);
+    }
+
+    public RemoteDevicesTest(FlagsWrapper flags) {
+        mSetFlagsRule = new SetFlagsRule(flags.getFlags());
+    }
+
+    @Before
+    public void setUp() {
+        mInOrder = inOrder(mAdapterService);
+        mHandlerThread = new HandlerThread("RemoteDevicesTestHandlerThread");
+        mHandlerThread.start();
+        mTestLooperManager =
+                InstrumentationRegistry.getInstrumentation()
+                        .acquireLooperManager(mHandlerThread.getLooper());
+
+        mockGetBluetoothManager(mAdapterService);
+        mockGetSystemService(mAdapterService, CompanionDeviceManager.class);
+        doReturn(mPackageManager).when(mAdapterService).getPackageManager();
+        mRemoteDevices = new RemoteDevices(mAdapterService, mHandlerThread.getLooper());
+        verify(mAdapterService).getSystemService(BluetoothManager.class);
+        if (Flags.watchDeviceOverrideAirplaneMode()) {
+            verify(mAdapterService, times(2)).getPackageManager();
+            verify(mAdapterService).getSystemService(CompanionDeviceManager.class);
+        }
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+    }
+
+    @After
+    public void tearDown() {
+        mTestLooperManager.release();
+        mHandlerThread.quit();
+    }
+
+    @Test
+    public void testSendUuidIntent() {
+        doNothing().when(mAdapterService).sendUuidsInternal(any(), any());
+
+        // Verify that a handler message is sent by the method call
+        mRemoteDevices.updateUuids(mDevice);
+        Message msg = mTestLooperManager.next();
+        assertThat(msg).isNotNull();
+
+        // Verify that executing that message results in a direct call and broadcast intent
+        mTestLooperManager.execute(msg);
+        verify(mAdapterService).sendUuidsInternal(any(), any());
+        verify(mAdapterService).sendBroadcast(any(), anyString(), any());
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testUpdateBatteryLevel_normalSequence() {
+        int batteryLevel = 10;
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that update same battery level for the same device does not trigger intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that updating battery level to different value triggers the intent again
+        batteryLevel = 15;
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testUpdateBatteryLevel_errorNegativeValue() {
+        int batteryLevel = BluetoothDevice.BATTERY_LEVEL_UNKNOWN;
+
+        // Verify that updating with invalid battery level does not trigger the intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that device property stays null after invalid update
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testUpdateBatteryLevel_errorTooLargeValue() {
+        int batteryLevel = 101;
+
+        // Verify that updating invalid battery level does not trigger the intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that device property stays null after invalid update
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testResetBatteryLevel_testResetBeforeUpdate() {
+        // Verify that resetting battery level keeps device property null
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ false);
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testResetBatteryLevel_testResetAfterUpdate() {
+        int batteryLevel = 10;
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that resetting battery level changes it back to BluetoothDevice
+        // .BATTERY_LEVEL_UNKNOWN
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+
+        // Verify no intent is sent after second reset
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ false);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent again
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testResetBatteryLevelOnHeadsetStateChange() {
+        int batteryLevel = 10;
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that resetting battery level changes it back to BluetoothDevice
+        // .BATTERY_LEVEL_UNKNOWN
+        mRemoteDevices.onHeadsetConnectionStateChanged(
+                mDevice, STATE_DISCONNECTING, STATE_DISCONNECTED);
+        verify(mAdapterService).getBatteryService();
+        verifyBatteryLevelUpdate(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent again
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testOnHeadsetStateChangeWithBatteryService_NotResetBatteryLevel() {
+        int batteryLevel = 10;
+
+        makeBatteryServiceAvailable(mDevice);
+        assertThat(mRemoteDevices.hasBatteryService(mDevice)).isTrue();
+        verify(mAdapterService).getBatteryService();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that battery level is not reset
+        mRemoteDevices.onHeadsetConnectionStateChanged(
+                mDevice, STATE_DISCONNECTING, STATE_DISCONNECTED);
+        verify(mAdapterService, times(2)).getBatteryService();
+
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNotNull();
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+
+        doReturn(Optional.empty()).when(mAdapterService).getBatteryService();
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testResetBatteryLevel_testAclStateChangeCallback() {
+        int batteryLevel = 10;
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that when device is completely disconnected, RemoteDevices reset battery level to
+        // BluetoothDevice.BATTERY_LEVEL_UNKNOWN
+        when(mAdapterService.getState()).thenReturn(BluetoothAdapter.STATE_ON);
+        mRemoteDevices.aclStateChangeCallback(
+                0,
+                Utils.getByteAddress(mDevice),
+                0, // Public address type
+                2, // LE transport
+                AbstractionLayer.BT_ACL_STATE_DISCONNECTED,
+                19,
+                BluetoothDevice.ERROR); // HCI code 19 remote terminated
+        // Verify ACTION_ACL_DISCONNECTED and BATTERY_LEVEL_CHANGED intent are sent
+        verifyIntentSent(hasAction(BluetoothDevice.ACTION_ACL_DISCONNECTED));
+
+        int newBatteryLevel = 20;
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent again
+        mRemoteDevices.updateBatteryLevel(mDevice, newBatteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(newBatteryLevel);
+    }
+
+    @Test
+    public void testHfIndicatorParser_testCorrectValue() {
+        int batteryLevel = 10;
+
+        // Verify that ACTION_HF_INDICATORS_VALUE_CHANGED intent updates battery level
+        mRemoteDevices.onHfIndicatorValueChanged(
+                mDevice, HeadsetHalConstants.HF_INDICATOR_BATTERY_LEVEL_STATUS, batteryLevel);
+        verifyBatteryLevelUpdate(batteryLevel);
+    }
+
+    @Test
+    public void testHfIndicatorParser_testWrongIndicatorId() {
+        int batteryLevel = 10;
+
+        mRemoteDevices.onHfIndicatorValueChanged(mDevice, batteryLevel, 3);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that device property is still null after invalid update
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+    }
+
+    @Test
+    public void testOnVendorSpecificHeadsetEvent_testCorrectPlantronicsXEvent() {
+        // Verify that correct ACTION_VENDOR_SPECIFIC_HEADSET_EVENT updates battery level
+        mRemoteDevices.onVendorSpecificHeadsetEvent(
+                mDevice,
+                BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_XEVENT,
+                BluetoothAssignedNumbers.PLANTRONICS,
+                BluetoothHeadset.AT_CMD_TYPE_SET,
+                getXEventArray(3, 8));
+        verifyBatteryLevelUpdate(42);
+    }
+
+    @Test
+    public void testOnVendorSpecificHeadsetEvent_testCorrectAppleBatteryVsc() {
+        // Verify that correct ACTION_VENDOR_SPECIFIC_HEADSET_EVENT updates battery level
+        mRemoteDevices.onVendorSpecificHeadsetEvent(
+                mDevice,
+                BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV,
+                BluetoothAssignedNumbers.APPLE,
+                BluetoothHeadset.AT_CMD_TYPE_SET,
+                new Object[] {
+                    3,
+                    BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                    5,
+                    2,
+                    1,
+                    3,
+                    10
+                });
+        verifyBatteryLevelUpdate(60);
+    }
+
+    @Test
+    public void testGetBatteryLevelFromXEventVsc() {
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(3, 8))).isEqualTo(42);
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(10, 11)))
+                .isEqualTo(100);
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(1, 1)))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(3, 1)))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(-1, 1)))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(RemoteDevices.getBatteryLevelFromXEventVsc(getXEventArray(-1, -1)))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+    }
+
+    @Test
+    public void testGetBatteryLevelFromAppleBatteryVsc() {
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    1,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    0
+                                }))
+                .isEqualTo(10);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    1,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    9
+                                }))
+                .isEqualTo(100);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    3,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    5,
+                                    2,
+                                    1,
+                                    3,
+                                    10
+                                }))
+                .isEqualTo(60);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    3,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    5,
+                                    2,
+                                    1,
+                                    3
+                                }))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    1,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    10
+                                }))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    1,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    -1
+                                }))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {
+                                    1,
+                                    BluetoothHeadset
+                                            .VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                                    "5"
+                                }))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(RemoteDevices.getBatteryLevelFromAppleBatteryVsc(new Object[] {1, 35, 37}))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+        assertThat(
+                        RemoteDevices.getBatteryLevelFromAppleBatteryVsc(
+                                new Object[] {1, "WRONG", "WRONG"}))
+                .isEqualTo(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+    }
+
+    @Test
+    public void testResetBatteryLevelOnHeadsetClientStateChange() {
+        int batteryLevel = 10;
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that resetting battery level changes it back to BluetoothDevice
+        // .BATTERY_LEVEL_UNKNOWN
+        mRemoteDevices.onHeadsetClientConnectionStateChanged(
+                mDevice, STATE_DISCONNECTING, STATE_DISCONNECTED);
+        verify(mAdapterService).getBatteryService();
+        verifyBatteryLevelUpdate(BluetoothDevice.BATTERY_LEVEL_UNKNOWN);
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent again
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testHeadsetClientDisconnectedWithBatteryService_NotResetBatteryLevel() {
+        int batteryLevel = 10;
+
+        makeBatteryServiceAvailable(mDevice);
+        assertThat(mRemoteDevices.hasBatteryService(mDevice)).isTrue();
+        verify(mAdapterService).getBatteryService();
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that battery level is not reset.
+        mRemoteDevices.onHeadsetClientConnectionStateChanged(
+                mDevice, STATE_DISCONNECTING, STATE_DISCONNECTED);
+        verify(mAdapterService, times(2)).getBatteryService();
+
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNotNull();
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+
+        doReturn(Optional.empty()).when(mAdapterService).getBatteryService();
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testUpdateBatteryLevelWithBas_overridesHfpBatteryLevel() {
+        int batteryLevelHfp = 10;
+        int batteryLevelBas = 15;
+
+        makeBatteryServiceAvailable(mDevice);
+        assertThat(mRemoteDevices.hasBatteryService(mDevice)).isTrue();
+        verify(mAdapterService).getBatteryService();
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevelHfp, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevelHfp);
+
+        // Verify that updating battery service overrides hfp battery level
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevelBas, /* fromBas= */ true);
+        verifyBatteryLevelUpdate(batteryLevelBas);
+
+        // Verify that the battery level persists
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ true);
+        if (Flags.consistentBatteryLevel()) {
+            verifyNoMoreInteractions(mAdapterService);
+
+            // We lost both connection and battery level is reset
+            mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ false);
+            verifyBatteryLevelUpdate(BATTERY_LEVEL_UNKNOWN);
+        } else {
+            verifyBatteryLevelUpdate(batteryLevelHfp);
+        }
+
+        doReturn(Optional.empty()).when(mAdapterService).getBatteryService();
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    @EnableFlags(Flags.FLAG_CONSISTENT_BATTERY_LEVEL)
+    public void testUpdateBatteryLevelWithHfp_overridesUnknownBasBatteryLevel() {
+        int batteryLevelHfp = 10;
+        int batteryLevelBas = 15;
+        int batteryLevelHfp2 = 20;
+
+        makeBatteryServiceAvailable(mDevice);
+        assertThat(mRemoteDevices.hasBatteryService(mDevice)).isTrue();
+        verify(mAdapterService).getBatteryService();
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevelHfp, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevelHfp);
+
+        // Verify that updating battery service overrides hfp battery level
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevelBas, /* fromBas= */ true);
+        verifyBatteryLevelUpdate(batteryLevelBas);
+
+        // Verify that the battery level persists
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ true);
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that the battery level
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevelHfp2, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevelHfp2);
+
+        doReturn(Optional.empty()).when(mAdapterService).getBatteryService();
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testUpdateBatteryLevelWithSameValue_notSendBroadcast() {
+        int batteryLevel = 10;
+
+        makeBatteryServiceAvailable(mDevice);
+        assertThat(mRemoteDevices.hasBatteryService(mDevice)).isTrue();
+        verify(mAdapterService).getBatteryService();
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that updating battery service doesn't send broadcast
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ true);
+        verifyNoMoreInteractions(mAdapterService);
+
+        // Verify that the battery level isn't reset
+        mRemoteDevices.resetBatteryLevel(mDevice, /* fromBas= */ true);
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+        verifyNoMoreInteractions(mAdapterService);
+
+        doReturn(Optional.empty()).when(mAdapterService).getBatteryService();
+        verifyNoMoreInteractions(mAdapterService);
+    }
+
+    @Test
+    public void testAgBatteryLevelIndicator_testCorrectValue() {
+        int chargeIndicator = 3;
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that ACTION_AG_EVENT intent updates battery level
+        mRemoteDevices.onAgBatteryLevelChanged(mDevice, chargeIndicator);
+        verifyBatteryLevelUpdate(RemoteDevices.batteryChargeIndicatorToPercentage(chargeIndicator));
+    }
+
+    @Test
+    public void testMultipleAddDeviceProperties() {
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+        DeviceProperties prop1 =
+                mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+        DeviceProperties prop2 =
+                mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+        assertThat(prop1).isEqualTo(prop2);
+    }
+
+    @Test
+    public void testSetGetHfAudioPolicyForRemoteAg() {
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+
+        DeviceProperties deviceProp = mRemoteDevices.getDeviceProperties(mDevice);
+        BluetoothSinkAudioPolicy policies =
+                new BluetoothSinkAudioPolicy.Builder()
+                        .setCallEstablishPolicy(BluetoothSinkAudioPolicy.POLICY_ALLOWED)
+                        .setActiveDevicePolicyAfterConnection(
+                                BluetoothSinkAudioPolicy.POLICY_ALLOWED)
+                        .setInBandRingtonePolicy(BluetoothSinkAudioPolicy.POLICY_ALLOWED)
+                        .build();
+        deviceProp.setHfAudioPolicyForRemoteAg(policies);
+
+        // Verify that the audio policy properties are set and get properly
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getHfAudioPolicyForRemoteAg())
+                .isEqualTo(policies);
+    }
+
+    @Test
+    public void testIsCoordinatedSetMemberAsLeAudioEnabled() {
+        ExtendedMockito.doReturn(true)
+                .when(() -> Config.isProfileSupported(BluetoothProfile.CSIP_SET_COORDINATOR));
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+        mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+
+        DeviceProperties deviceProp = mRemoteDevices.getDeviceProperties(mDevice);
+        deviceProp.setIsCoordinatedSetMember(true);
+
+        assertThat(deviceProp.isCoordinatedSetMember()).isTrue();
+    }
+
+    @Test
+    public void testIsCoordinatedSetMemberAsLeAudioDisabled() {
+        ExtendedMockito.doReturn(false)
+                .when(() -> Config.isProfileSupported(BluetoothProfile.CSIP_SET_COORDINATOR));
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+        mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+
+        DeviceProperties deviceProp = mRemoteDevices.getDeviceProperties(mDevice);
+        deviceProp.setIsCoordinatedSetMember(true);
+
+        assertThat(deviceProp.isCoordinatedSetMember()).isFalse();
+    }
+
+    @Test
+    public void testIsDeviceNull() {
+        assertThat(mRemoteDevices.getDeviceProperties(null)).isNull();
+    }
+
+    private static Object[] getXEventArray(int batteryLevel, int numLevels) {
+        ArrayList<Object> list = new ArrayList<>();
+        list.add(BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_XEVENT_BATTERY_LEVEL);
+        list.add(batteryLevel);
+        list.add(numLevels);
+        list.add(0);
+        list.add(0);
+        return list.toArray();
+    }
+
+    private void makeBatteryServiceAvailable(BluetoothDevice device) {
+        BatteryService batteryService = mock(BatteryService.class);
+        when(batteryService.getConnectionState(device)).thenReturn(STATE_CONNECTED);
+        doReturn(Optional.of(batteryService)).when(mAdapterService).getBatteryService();
+    }
+
+    @Test
+    @EnableFlags(Flags.FLAG_ENABLE_BATTERY_LEVEL_UPDATE_ONLY_THROUGH_HF_INDICATOR)
+    public void testResetBatteryLevel_testHfpBatteryIndicatorEnabled() {
+        int batteryLevel = 25;
+
+        // Verify that device property is null initially
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNull();
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, batteryLevel, /* fromBas= */ false);
+
+        verifyBatteryLevelUpdate(batteryLevel);
+
+        // Verify that user can get battery level after the update
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNotNull();
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+
+        // Verify that the HFP indicator is disabled
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).isHfpBatteryIndicatorEnabled())
+                .isFalse();
+
+        // Set HF indicator
+        mRemoteDevices.onHfIndicatorStatus(
+                mDevice, HeadsetHalConstants.HF_INDICATOR_BATTERY_LEVEL_STATUS, true);
+
+        // Verify that the HFP indicator is enabled
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).isHfpBatteryIndicatorEnabled())
+                .isTrue();
+
+        // Try to set battery level with vendor specific event
+        mRemoteDevices.onVendorSpecificHeadsetEvent(
+                mDevice,
+                BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV,
+                BluetoothAssignedNumbers.APPLE,
+                BluetoothHeadset.AT_CMD_TYPE_SET,
+                new Object[] {
+                    3,
+                    BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                    5,
+                    2,
+                    1,
+                    3,
+                    10
+                });
+
+        // Vendor specific event xevent
+        mRemoteDevices.onVendorSpecificHeadsetEvent(
+                mDevice,
+                BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_XEVENT,
+                BluetoothAssignedNumbers.PLANTRONICS,
+                BluetoothHeadset.AT_CMD_TYPE_SET,
+                getXEventArray(3, 8));
+
+        verifyNoIntentSentForBatteryLevelUpdate();
+
+        // Verify that the battery level is still same
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+
+        int newBatteryLevel = 60;
+
+        // Verify that updating battery level triggers ACTION_BATTERY_LEVEL_CHANGED intent
+        mRemoteDevices.updateBatteryLevel(mDevice, newBatteryLevel, false);
+
+        verifyBatteryLevelUpdate(newBatteryLevel);
+
+        // Verify that user can get battery level after the update
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNotNull();
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(newBatteryLevel);
+
+        // Verify that the HFP indicator is enabled
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).isHfpBatteryIndicatorEnabled())
+                .isTrue();
+
+        // Set HF indicator to false
+        mRemoteDevices.onHfIndicatorStatus(
+                mDevice, HeadsetHalConstants.HF_INDICATOR_BATTERY_LEVEL_STATUS, false);
+
+        // Verify that the HFP indicator is disabled
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).isHfpBatteryIndicatorEnabled())
+                .isFalse();
+
+        // Try to set battery level with vendor specific event
+        mRemoteDevices.onVendorSpecificHeadsetEvent(
+                mDevice,
+                BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV,
+                BluetoothAssignedNumbers.APPLE,
+                BluetoothHeadset.AT_CMD_TYPE_SET,
+                new Object[] {
+                    3,
+                    BluetoothHeadset.VENDOR_SPECIFIC_HEADSET_EVENT_IPHONEACCEV_BATTERY_LEVEL,
+                    4,
+                    2,
+                    1,
+                    3,
+                    10
+                });
+
+        newBatteryLevel = 50;
+        verifyBatteryLevelUpdate(newBatteryLevel);
+
+        // Verify that the battery level is still same
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(newBatteryLevel);
+    }
+
+    @Test
+    @EnableFlags(Flags.FLAG_LINK_STATUS_API)
+    public void testLinkState_bredr() {
+        final int transport = TRANSPORT_BREDR;
+
+        // Prepare the base device property
+        if (mRemoteDevices.getDeviceProperties(mDevice) == null) {
+            mRemoteDevices.addDeviceProperties(Utils.getBytesFromAddress(mDevice.getAddress()));
+        }
+
+        // Validate the connected state
+        DeviceProperties deviceProp = mRemoteDevices.getDeviceProperties(mDevice);
+        deviceProp.setConnected(transport, 1);
+        assertThat(deviceProp.getConnectionHandle(transport)).isEqualTo(1);
+
+        // Validate encryption
+        deviceProp.setEncryptionStatus(transport, 10, BluetoothDevice.ENCRYPTION_ALGORITHM_AES);
+        EncryptionStatus encryptionStatus = deviceProp.getEncryptionStatus(transport);
+        assertThat(encryptionStatus.getAlgorithm())
+                .isEqualTo(BluetoothDevice.ENCRYPTION_ALGORITHM_AES);
+        assertThat(encryptionStatus.getKeySize()).isEqualTo(10);
+
+        // Invalid encryption should be null
+        deviceProp.setEncryptionStatus(transport, 0, BluetoothDevice.ENCRYPTION_ALGORITHM_E0);
+        assertThat(deviceProp.getEncryptionStatus(transport)).isNull();
+
+        // Set disconnected, and validate the state.
+        deviceProp.setDisconnected(transport);
+        assertThat(deviceProp.getConnectionHandle(transport)).isEqualTo(BluetoothDevice.ERROR);
+    }
+
+    private void verifyBatteryLevelUpdate(int batteryLevel) {
+        verifyIntentSent(
+                hasAction(BluetoothDevice.ACTION_BATTERY_LEVEL_CHANGED),
+                hasExtra(BluetoothDevice.EXTRA_DEVICE, mDevice),
+                hasExtra(BluetoothDevice.EXTRA_BATTERY_LEVEL, batteryLevel));
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice)).isNotNull();
+        assertThat(mRemoteDevices.getDeviceProperties(mDevice).getBatteryLevel())
+                .isEqualTo(batteryLevel);
+    }
+
+    private void verifyNoIntentSentForBatteryLevelUpdate() {
+        mInOrder.verify(mAdapterService, never()).sendBroadcast(any(), any(), any());
+        mInOrder.verify(mAdapterService, never()).sendBroadcastAsUser(any(), any(), any(), any());
+        mInOrder.verify(mAdapterService, never())
+                .sendBroadcastWithMultiplePermissions(any(), any());
+    }
+
+    private void verifyIntentSent(Matcher<Intent>... matchers) {
+        mInOrder.verify(mAdapterService)
+                .sendBroadcast(
+                        MockitoHamcrest.argThat(AllOf.allOf(matchers)),
+                        eq(BLUETOOTH_CONNECT),
+                        any(Bundle.class));
+    }
+}
